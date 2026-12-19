@@ -13,8 +13,18 @@ class Worker
     value
   end
 
-  def self.max_consecutive_failures
-    Integer ENV.fetch('WORKER_MAX_FAILURES', '5')
+  def self.max_backoff
+    value = Integer ENV.fetch('WORKER_MAX_BACKOFF', '1800')
+    raise ArgumentError, 'WORKER_MAX_BACKOFF must be positive' unless value.positive?
+
+    value
+  end
+
+  def self.backoff_for(failures)
+    return interval if failures <= 0
+
+    delay = interval * (2**[failures - 1, 30].min)
+    [delay, max_backoff].min
   end
 
   def self.run
@@ -44,23 +54,25 @@ class Worker
     Item.prune story_ids
   end
 
+  # Stays alive across transient HN outages with capped exponential backoff
+  # rather than exiting; letting the container stop exposes local-only Swarm
+  # images to nightly Docker prune, while /health already signals staleness.
   def self.start
     failures = 0
     loop do
       begin
         run
         failures = 0
+        delay = interval
       rescue Interrupt, SignalException
         raise
       rescue StandardError => e
         failures += 1
-        App.logger.error "Worker run failed (#{e.class}): #{e}\n#{Array(e.backtrace).join("\n")}"
-        if failures >= max_consecutive_failures
-          App.logger.fatal "Worker exiting after #{failures} consecutive failures"
-          raise
-        end
+        delay = backoff_for(failures)
+        App.logger.error "Worker run failed (#{failures} consecutive, #{e.class}): #{e}; " \
+                         "retrying in #{delay}s\n#{Array(e.backtrace).join("\n")}"
       end
-      sleep interval
+      sleep delay
     end
   end
 end

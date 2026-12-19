@@ -51,36 +51,61 @@ class WorkerTest < Minitest::Test
     assert_equal 2, runs
   end
 
-  def test_start_gives_up_after_consecutive_failures
-    Worker.stub :interval, 0.01 do
-      Worker.stub :max_consecutive_failures, 2 do
-        Worker.stub :run, -> { raise 'boom' } do
-          error = assert_raises(RuntimeError) { Worker.start }
-          assert_equal 'boom', error.message
+  def test_start_backs_off_exponentially_and_caps_without_exiting
+    runs = 0
+    sleeps = []
+
+    Worker.stub :interval, 10 do
+      Worker.stub :max_backoff, 25 do
+        Worker.stub :sleep, ->(s) { sleeps << s } do
+          Worker.stub :run, lambda {
+            runs += 1
+            throw :done if runs > 4
+
+            raise Worker::FetchFailed, 'outage'
+          } do
+            capture_log { catch(:done) { Worker.start } }
+          end
         end
       end
     end
+
+    assert_equal 5, runs
+    assert_equal [10, 20, 25, 25], sleeps
   end
 
-  def test_start_resets_failures_after_success
+  def test_start_resets_backoff_after_success
     runs = 0
+    sleeps = []
 
-    Worker.stub :interval, 0.01 do
-      Worker.stub :max_consecutive_failures, 2 do
-        Worker.stub :run, lambda {
-          runs += 1
-          case runs
-          when 1, 3 then raise Worker::FetchFailed, 'outage'
-          when 2 then nil
-          else throw :done
+    Worker.stub :interval, 10 do
+      Worker.stub :max_backoff, 60 do
+        Worker.stub :sleep, ->(s) { sleeps << s } do
+          Worker.stub :run, lambda {
+            runs += 1
+            case runs
+            when 1, 2, 4 then raise Worker::FetchFailed, 'outage'
+            when 3 then nil
+            else throw :done
+            end
+          } do
+            capture_log { catch(:done) { Worker.start } }
           end
-        } do
-          catch(:done) { Worker.start }
         end
       end
     end
 
-    assert_equal 4, runs
+    assert_equal 5, runs
+    assert_equal [10, 20, 10, 10], sleeps
+  end
+
+  def test_max_backoff_rejects_non_positive
+    with_env 'WORKER_MAX_BACKOFF' => '0' do
+      assert_raises(ArgumentError) { Worker.max_backoff }
+    end
+    with_env 'WORKER_MAX_BACKOFF' => '-5' do
+      assert_raises(ArgumentError) { Worker.max_backoff }
+    end
   end
 
   def test_interval_rejects_zero
