@@ -531,4 +531,54 @@ class AppTest < Minitest::Test
     assert_includes last_response.body, 'Real story'
     refute_includes last_response.body, 'not a story'
   end
+
+  # --- health & worker freshness --------------------------------------------
+
+  def test_health_ok_when_stories_are_fresh
+    create_item id: 1, title: 'Fresh story', updated_at: 2.minutes.ago
+
+    get '/health'
+
+    assert_equal 200, last_response.status
+    assert_includes last_response.content_type, 'application/json'
+    assert_includes last_response.headers['Cache-Control'], 'no-store'
+    body = JSON.parse(last_response.body)
+    assert_equal 'ok', body['status']
+    assert_equal App::DEFAULT_HEALTH_MAX_STALE_SECONDS, body['max_stale_seconds']
+    assert_operator body['age_seconds'], :<=, 180
+    assert body['last_updated_at']
+  end
+
+  def test_health_503_when_stories_are_stale
+    create_item id: 1, title: 'Old story', updated_at: 2.hours.ago
+    # A fresh comment does not mask a stalled story refresh.
+    create_item id: 2, type: 'comment', text: 'Reply', updated_at: 1.minute.ago
+
+    get '/health'
+
+    assert_equal 503, last_response.status
+    body = JSON.parse(last_response.body)
+    assert_equal 'stale', body['status']
+    assert_operator body['age_seconds'], :>, body['max_stale_seconds']
+  end
+
+  def test_health_503_when_no_stories_exist
+    get '/health'
+
+    assert_equal 503, last_response.status
+    body = JSON.parse(last_response.body)
+    assert_equal 'empty', body['status']
+    assert_nil body['last_updated_at']
+  end
+
+  def test_health_respects_max_stale_env_override
+    create_item id: 1, title: 'Moderately old', updated_at: 10.minutes.ago
+
+    with_env 'HEALTH_MAX_STALE_SECONDS' => '300' do
+      get '/health'
+    end
+
+    assert_equal 503, last_response.status
+    assert_equal 300, JSON.parse(last_response.body)['max_stale_seconds']
+  end
 end

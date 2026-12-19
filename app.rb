@@ -10,12 +10,22 @@ Dotenv.load '.env.local', '.env'
 
 require 'logger'
 require 'digest'
+require 'json'
+require 'time'
 require 'active_record'
 require './models/item'
 
 # The App
 class App < Sinatra::Base
   MIN_SCORES = [0, 50, 100, 200, 300, 400, 500, 750, 1000].freeze
+  DEFAULT_HEALTH_MAX_STALE_SECONDS = 1800
+
+  def self.health_max_stale_seconds
+    value = Integer ENV.fetch('HEALTH_MAX_STALE_SECONDS', DEFAULT_HEALTH_MAX_STALE_SECONDS.to_s)
+    raise ArgumentError, 'HEALTH_MAX_STALE_SECONDS must be positive' unless value.positive?
+
+    value
+  end
 
   # Rendered into the ? cheatsheet. Kept beside the routes rather than in the
   # templates so each page documents the keys its own script actually binds.
@@ -149,6 +159,38 @@ class App < Sinatra::Base
     cache_for thread.values
     @title += " - #{@story.data['title']}"
     erb :story
+  end
+
+  get '/health' do
+    cache_control :no_store
+    content_type :json
+
+    max_stale = App.health_max_stale_seconds
+    last_updated_at = Item.stories.maximum(:updated_at)
+
+    unless last_updated_at
+      status 503
+      return JSON.generate(
+        status: 'empty',
+        last_updated_at: nil,
+        age_seconds: nil,
+        max_stale_seconds: max_stale
+      )
+    end
+
+    age_seconds = [(Time.now.utc - last_updated_at.utc).round, 0].max
+    fresh = age_seconds <= max_stale
+    status(fresh ? 200 : 503)
+    JSON.generate(
+      status: fresh ? 'ok' : 'stale',
+      last_updated_at: last_updated_at.utc.iso8601,
+      age_seconds: age_seconds,
+      max_stale_seconds: max_stale
+    )
+  rescue ActiveRecord::ActiveRecordError => e
+    App.logger.error "Health check database error (#{e.class}): #{e}"
+    status 503
+    JSON.generate(status: 'error', error: 'database unavailable')
   end
 
   not_found do
